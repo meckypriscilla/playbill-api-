@@ -6,11 +6,12 @@ from psycopg2.extras import RealDictCursor
 import requests
 import time
 import json
+import datetime
 import os
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from collections import Counter
 
-app = FastAPI(title="Playbill — Lembar Program, Biodata & Kredit Bintang Layar", version="5.0.0")
+app = FastAPI(title="Playbill — Lembar Program, Biodata & Kredit Bintang Layar", version="5.2.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -45,7 +46,28 @@ def get_conn():
         return psycopg2.connect(url)
     return psycopg2.connect(**DB_CONFIG)
 
-# ---------- WIKIPEDIA HELPERS ----------
+# ---------- DATE SANITIZER ----------
+def sanitize_date(bd):
+    """Ubah tanggal parsial Wikidata (mis. 1980-00-00) jadi 1980-01-01; invalid -> None."""
+    if not bd:
+        return None
+    parts = str(bd).split("-")
+    if len(parts) != 3:
+        return None
+    y, m, d = parts
+    if not y.isdigit() or y == "0000":
+        return None
+    if m == "00":
+        m = "01"
+    if d == "00":
+        d = "01"
+    try:
+        datetime.date(int(y), int(m), int(d))
+        return f"{y}-{m}-{d}"
+    except Exception:
+        return None
+
+# ---------- WIKIPEDIA PHOTO HELPERS ----------
 def wiki_thumb(query: str, kind: str = "person"):
     if not query:
         return None
@@ -90,6 +112,107 @@ def wiki_thumb(query: str, kind: str = "person"):
 
 def _is_broken_url(url):
     return (not url) or ("Special:FilePath" in str(url))
+
+# ---------- WIKIDATA BIRTH INFO ----------
+def wikidata_birth_info(name: str):
+    """Ambil tanggal & tempat lahir dari Wikidata. Returns (date_str, place_str)."""
+    if not name:
+        return None, None
+    try:
+        r = requests.get(
+            "https://www.wikidata.org/w/api.php",
+            params={
+                "action": "wbsearchentities",
+                "search": name,
+                "language": "en",
+                "uselang": "en",
+                "type": "item",
+                "limit": 3,
+                "format": "json",
+            },
+            headers=WIKI_HEADERS, timeout=5,
+        )
+        results = r.json().get("search", [])
+    except Exception:
+        return None, None
+
+    if not results:
+        return None, None
+
+    for res in results[:3]:
+        qid = res.get("id")
+        if not qid:
+            continue
+        try:
+            r2 = requests.get(
+                "https://www.wikidata.org/w/api.php",
+                params={
+                    "action": "wbgetentities",
+                    "ids": qid,
+                    "props": "claims",
+                    "format": "json",
+                },
+                headers=WIKI_HEADERS, timeout=5,
+            )
+            claims = r2.json().get("entities", {}).get(qid, {}).get("claims", {})
+            birth_date = None
+            place_name = None
+
+            if "P569" in claims:
+                for claim in claims["P569"]:
+                    time_val = claim.get("mainsnak", {}).get("datavalue", {}).get("value", {}).get("time")
+                    if time_val:
+                        bd = sanitize_date(time_val[1:11])
+                        if bd:
+                            birth_date = bd
+                            break
+
+            if birth_date and "P19" in claims:
+                for pclaim in claims["P19"]:
+                    place_qid = pclaim.get("mainsnak", {}).get("datavalue", {}).get("value", {}).get("id")
+                    if place_qid:
+                        try:
+                            r3 = requests.get(
+                                "https://www.wikidata.org/w/api.php",
+                                params={
+                                    "action": "wbgetentities",
+                                    "ids": place_qid,
+                                    "props": "labels",
+                                    "languages": "id|en",
+                                    "format": "json",
+                                },
+                                headers=WIKI_HEADERS, timeout=5,
+                            )
+                            labels = r3.json().get("entities", {}).get(place_qid, {}).get("labels", {})
+                            place_name = labels.get("id", {}).get("value") or labels.get("en", {}).get("value")
+                            break
+                        except Exception:
+                            pass
+
+            if birth_date:
+                return birth_date, place_name
+        except Exception:
+            continue
+
+    return None, None
+
+def wikipedia_summary(name: str):
+    """Ambil ringkasan biografi dari Wikipedia REST API."""
+    if not name:
+        return None
+    for lang in ("en", "id"):
+        try:
+            r = requests.get(
+                f"https://{lang}.wikipedia.org/api/rest_v1/page/summary/{requests.utils.quote(name)}",
+                headers=WIKI_HEADERS, timeout=4,
+            )
+            if r.status_code == 200:
+                extract = r.json().get("extract")
+                if extract:
+                    return extract.strip()
+        except Exception:
+            pass
+    return None
 
 # ---------- CACHE FILM HELPERS ----------
 def _cache_get(id_film: int):
@@ -601,7 +724,38 @@ def costars(id_tmdb: int, limit: int = 10):
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"DB Error: {str(e)}")
 
-# ---------- DOSSIER ----------
+@app.get("/api/aktor/{id_tmdb}/photo")
+def get_actor_photo(id_tmdb: int):
+    try:
+        conn = get_conn(); cur = conn.cursor(cursor_factory=RealDictCursor)
+        cur.execute("SELECT nama_aktor FROM aktor WHERE id_tmdb = %s", (id_tmdb,))
+        row = cur.fetchone()
+        if not row:
+            cur.close(); conn.close()
+            raise HTTPException(status_code=404, detail="Aktor tidak ditemukan")
+
+        cur.execute("SELECT foto_url FROM biodata_aktor WHERE id_tmdb = %s", (id_tmdb,))
+        b = cur.fetchone()
+        foto = b.get("foto_url") if b else None
+
+        if _is_broken_url(foto):
+            foto = wiki_thumb(row["nama_aktor"], kind="person")
+            if foto:
+                cur.execute("""
+                    INSERT INTO biodata_aktor (id_tmdb, foto_url)
+                    VALUES (%s, %s)
+                    ON CONFLICT (id_tmdb) DO UPDATE SET foto_url = EXCLUDED.foto_url
+                """, (id_tmdb, foto))
+                conn.commit()
+
+        cur.close(); conn.close()
+        return {"id_tmdb": id_tmdb, "foto_url": foto}
+    except HTTPException:
+        raise
+    except Exception as e:
+        return {"id_tmdb": id_tmdb, "foto_url": None, "error": str(e)}
+
+# ---------- DOSSIER (AUTO-FETCH BIODATA + GENRE REFETCH) ----------
 @app.get("/api/aktor/{id_tmdb}/dossier")
 def aktor_dossier(id_tmdb: int):
     try:
@@ -624,21 +778,67 @@ def aktor_dossier(id_tmdb: int):
             biodata = cur.fetchone()
 
         foto_url = biodata.get("foto_url") if biodata else None
-        if _is_broken_url(foto_url):
-            fetched = wiki_thumb(actor["nama_aktor"], kind="person")
-            if fetched:
-                foto_url = fetched
+        need_photo = _is_broken_url(foto_url)
+        need_birth = not (biodata and biodata.get("tanggal_lahir") and biodata.get("tempat_lahir"))
+        need_bio = not (biodata and biodata.get("biografi"))
+
+        if need_photo or need_birth or need_bio:
+            def _f_photo():
+                return wiki_thumb(actor["nama_aktor"], kind="person")
+            def _f_birth():
+                return wikidata_birth_info(actor["nama_aktor"])
+            def _f_bio():
+                return wikipedia_summary(actor["nama_aktor"])
+
+            with ThreadPoolExecutor(max_workers=3) as ex:
+                fut_photo = ex.submit(_f_photo) if need_photo else None
+                fut_birth = ex.submit(_f_birth) if need_birth else None
+                fut_bio = ex.submit(_f_bio) if need_bio else None
+
+                new_photo = None
+                new_bd, new_bp = None, None
+                new_bio = None
+
+                if fut_photo:
+                    try: new_photo = fut_photo.result(timeout=6)
+                    except Exception: pass
+                if fut_birth:
+                    try: new_bd, new_bp = fut_birth.result(timeout=8)
+                    except Exception: pass
+                if fut_bio:
+                    try: new_bio = fut_bio.result(timeout=6)
+                    except Exception: pass
+
+            updates = {}
+            if new_photo and need_photo:
+                foto_url = new_photo
+                updates["foto_url"] = new_photo
+            if new_bd and (biodata is None or not biodata.get("tanggal_lahir")):
+                updates["tanggal_lahir"] = new_bd
+            if new_bp and (biodata is None or not biodata.get("tempat_lahir")):
+                updates["tempat_lahir"] = new_bp
+            if new_bio and (biodata is None or not biodata.get("biografi")):
+                updates["biografi"] = new_bio
+
+            if updates:
                 try:
-                    cur.execute("""
-                        INSERT INTO biodata_aktor (id_tmdb, foto_url)
-                        VALUES (%s, %s)
-                        ON CONFLICT (id_tmdb) DO UPDATE SET foto_url = EXCLUDED.foto_url
-                    """, (id_tmdb, foto_url))
+                    cols = list(updates.keys())
+                    vals = [updates[k] for k in cols]
+                    placeholders = ", ".join(["%s"] * len(cols))
+                    set_clause = ", ".join([f"{c} = EXCLUDED.{c}" for c in cols])
+                    sql = f"""
+                        INSERT INTO biodata_aktor (id_tmdb, {', '.join(cols)})
+                        VALUES (%s, {placeholders})
+                        ON CONFLICT (id_tmdb) DO UPDATE SET {set_clause}
+                    """
+                    cur.execute(sql, [id_tmdb] + vals)
                     conn.commit()
                     if biodata is None:
-                        biodata = {"foto_url": foto_url}
-                    else:
+                        biodata = dict(updates)
                         biodata["foto_url"] = foto_url
+                    else:
+                        biodata = dict(biodata)
+                        biodata.update(updates)
                 except Exception:
                     conn.rollback()
 
@@ -702,6 +902,12 @@ def aktor_dossier(id_tmdb: int):
                     "jumlah_rating": cached.get("jumlah_rating"),
                     "sinopsis": cached.get("sinopsis"),
                 }
+                if not genres_list:
+                    g_raw = _friend_get(f"/api/film/{fid}/genre", timeout=3, retries=1)
+                    if g_raw and not (isinstance(g_raw, dict) and g_raw.get("error")):
+                        genres_list = _normalize_genres(g_raw)
+                        if genres_list:
+                            _save_film_cache(fid, genres=json.dumps(genres_list))
             else:
                 raw = _friend_get(f"/api/film/{fid}", timeout=5, retries=1)
                 if isinstance(raw, dict) and not raw.get("error") and (raw.get("judul") or raw.get("title")):
@@ -922,17 +1128,18 @@ def film_detail(id_film: int):
 def about():
     return {
         "service": "Playbill — Lembar Program, Biodata & Kredit Bintang Layar",
-        "version": "5.0.0",
+        "version": "5.2.0",
         "concept": "Majalah/arsip profil bintang layar berbasis database relasional PostgreSQL + integrasi REST API.",
         "data_sources": [
-            {"nama": "PostgreSQL lokal (db_film_service)", "isi": "aktor (54.588), film_aktor (106.084 kredit), biodata_aktor, film_cache, top_pairs"},
-            {"nama": "Dataset TMDB (CSV hasil split_credits.py)", "isi": "id_tmdb, nama_aktor, gender (0=belum diisi, 1=perempuan, 2=laki-laki), id_film, peran, urutan billing"},
-            {"nama": "API Katalog Hiburan CineMi", "url": FRIEND_API_BASE, "isi": "judul, tahun_rilis, rating, jumlah_rating, sinopsis, genre (di-cache ke film_cache)"},
-            {"nama": "Wikimedia/Wikipedia API", "isi": "foto aktor & poster film (lisensi bebas/fair-use via pageimages)"},
+            {"nama": "PostgreSQL cloud (Neon)", "isi": "aktor (54.588), film_aktor (106.084 kredit), biodata_aktor, film_cache, top_pairs"},
+            {"nama": "Dataset TMDB (CSV hasil split_credits.py)", "isi": "id_tmdb, nama_aktor, gender, id_film, peran, urutan billing"},
+            {"nama": "API Katalog Hiburan", "url": FRIEND_API_BASE, "isi": "judul, tahun_rilis, rating, jumlah_rating, sinopsis, genre (di-cache)"},
+            {"nama": "Wikimedia / Wikidata API", "isi": "foto aktor, poster film, tanggal & tempat lahir, biografi singkat"},
         ],
         "integrasi": [
-            "Playbill menarik metadata film dari API CineMi (/api/film, /api/film/{id}, /api/film/{id}/genre) dan menyimpannya ke tabel film_cache agar tahan saat koneksi lambat/mati.",
-            "CineMi dapat menarik kredit pemain dari Playbill melalui endpoint GET /api/film/{id_film}/cast.",
+            "Playbill menarik metadata film dari API Katalog dan menyimpannya ke film_cache agar tahan saat koneksi lambat/mati.",
+            "Katalog Hiburan dapat menarik susunan pemain dari Playbill lewat GET /api/film/{id_film}/cast.",
+            "Biodata (tanggal & tempat lahir, biografi) diambil otomatis dari Wikidata + Wikipedia lalu di-cache ke biodata_aktor.",
         ],
         "endpoints": {
             "health": "GET /health",
@@ -947,44 +1154,13 @@ def about():
             "detail_aktor": "GET /api/aktor/{id_tmdb}",
             "films_by_aktor": "GET /api/aktor/{id_tmdb}/films",
             "costars": "GET /api/aktor/{id_tmdb}/costars?limit=10",
+            "photo": "GET /api/aktor/{id_tmdb}/photo",
             "cast_by_film": "GET /api/film/{id_film}/cast",
             "search_film": "GET /api/film/search?q=star",
             "film_detail": "GET /api/film/{id_film}/detail"
         },
         "external": {"friend_api": FRIEND_API_BASE}
     }
-
-@app.get("/api/aktor/{id_tmdb}/photo")
-def get_actor_photo(id_tmdb: int):
-    """Ambil foto aktor: cek DB dulu; kalau kosong cari Wikipedia lalu simpan."""
-    try:
-        conn = get_conn(); cur = conn.cursor(cursor_factory=RealDictCursor)
-        cur.execute("SELECT nama_aktor FROM aktor WHERE id_tmdb = %s", (id_tmdb,))
-        row = cur.fetchone()
-        if not row:
-            cur.close(); conn.close()
-            raise HTTPException(status_code=404, detail="Aktor tidak ditemukan")
-
-        cur.execute("SELECT foto_url FROM biodata_aktor WHERE id_tmdb = %s", (id_tmdb,))
-        b = cur.fetchone()
-        foto = b.get("foto_url") if b else None
-
-        if _is_broken_url(foto):
-            foto = wiki_thumb(row["nama_aktor"], kind="person")
-            if foto:
-                cur.execute("""
-                    INSERT INTO biodata_aktor (id_tmdb, foto_url)
-                    VALUES (%s, %s)
-                    ON CONFLICT (id_tmdb) DO UPDATE SET foto_url = EXCLUDED.foto_url
-                """, (id_tmdb, foto))
-                conn.commit()
-
-        cur.close(); conn.close()
-        return {"id_tmdb": id_tmdb, "foto_url": foto}
-    except HTTPException:
-        raise
-    except Exception as e:
-        return {"id_tmdb": id_tmdb, "foto_url": None, "error": str(e)}
 
 @app.get("/")
 def root():
