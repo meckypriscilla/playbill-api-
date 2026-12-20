@@ -30,8 +30,8 @@ DB_CONFIG = {
     "port": 5432
 }
 
-FRIEND_API_BASE = os.environ.get("FRIEND_API_BASE", "https://move-green-nebulizer.ngrok-free.dev")
-FRIEND_HEADERS = {"ngrok-skip-browser-warning": "true"}
+FRIEND_API_BASE = os.environ.get("FRIEND_API_BASE", "https://cinemi-film-production.up.railway.app").rstrip("/")
+FRIEND_HEADERS = {}
 WIKI_HEADERS = {
     "User-Agent": "PlaybillStudentProject/1.0 (academic project; contact: student@example.com)"
 }
@@ -41,7 +41,7 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 def get_conn():
     if DATABASE_URL:
         url = DATABASE_URL
-        if "sslmode=" not in url and "render.com" in url:
+        if "sslmode=" not in url and ("render.com" in url or "neon.tech" in url):
             url += ("&" if "?" in url else "?") + "sslmode=require"
         return psycopg2.connect(url)
     return psycopg2.connect(**DB_CONFIG)
@@ -1164,7 +1164,7 @@ def about():
 
 @app.get("/")
 def root():
-    return about()
+    return FileResponse(os.path.join(BASE_DIR, "dashboard.html"))
 
 @app.get("/dashboard")
 def dashboard():
